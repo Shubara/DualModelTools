@@ -16,11 +16,24 @@ from tkinter import Tk, BooleanVar, Canvas, StringVar, filedialog, messagebox
 from tkinter import ttk
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
-from arc_slot_tool import ensure_helm_xfs, normalize_arc_rig, rewrite_arc
+from arc_slot_tool import (
+    align_arc_rig,
+    rebase_arc_to_reference,
+    CHEST_ONLY_BONE_IDS,
+    ensure_helm_xfs,
+    normalize_arc_rig,
+    reference_rig_from_arcs,
+    restrict_reference_rig,
+    rewrite_arc,
+)
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEFAULT_KABUTO_RIG_ARC = TOOLS_DIR / "template" / "body.arc"
+ALIGN_REFERENCE_ARMOR_A = "Armor A"
+ALIGN_REFERENCE_KABUTO = "Kabuto rig"
+ALIGN_REFERENCE_ARMOR_B = "Armor B"
+ALIGN_REFERENCE_KABUTO_REBASE = "Kabuto rebase"
 PERSONALIZATION_PATH = TOOLS_DIR / "personalization.json"
 DEVKITPRO_GUIDE = "https://devkitpro.org/wiki/Getting_Started"
 ARM_GCC_NAME = "arm-none-eabi-gcc.exe"
@@ -400,6 +413,14 @@ class DualModelGUI(Tk):
             for side in ("A", "B")
         }
         self.rig_checkbuttons = {}
+        self.align_rig_to_b = BooleanVar(value=True)
+        self.align_strength = StringVar(value="1.0")
+        self.align_chest_offset = StringVar(value="0")
+        self.align_chest_offset_z = StringVar(value="0")
+        self.align_upper_body_z = StringVar(value="0")
+        self.align_chest_only = BooleanVar(value=False)
+        self.align_whole_set = BooleanVar(value=True)
+        self.align_reference_source = StringVar(value=ALIGN_REFERENCE_ARMOR_A)
 
         self.build_ui()
         if self.personalization_error:
@@ -601,6 +622,90 @@ class DualModelGUI(Tk):
             wraplength=1100,
             justify="left",
         ).pack(anchor="w", padx=8, pady=(2, 8))
+
+        align_row = ttk.Frame(mapping)
+        align_row.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Checkbutton(
+            align_row,
+            text=(
+                "Retarget set skeleton "
+                "(fixes shifted chest/torso)"
+            ),
+            variable=self.align_rig_to_b,
+        ).pack(side="left")
+        ttk.Label(align_row, text="Reference skeleton:").pack(
+            side="left", padx=(12, 4)
+        )
+        ttk.Combobox(
+            align_row,
+            textvariable=self.align_reference_source,
+            values=(
+                ALIGN_REFERENCE_ARMOR_A,
+                ALIGN_REFERENCE_KABUTO,
+                ALIGN_REFERENCE_ARMOR_B,
+                ALIGN_REFERENCE_KABUTO_REBASE,
+            ),
+            state="readonly",
+            width=14,
+        ).pack(side="left")
+        ttk.Label(
+            align_row,
+            text="Strength (0 = keep Armor A, 1 = full):",
+        ).pack(side="left", padx=(12, 4))
+        ttk.Spinbox(
+            align_row,
+            textvariable=self.align_strength,
+            from_=0.0,
+            to=1.0,
+            increment=0.05,
+            width=5,
+        ).pack(side="left")
+        ttk.Label(
+            align_row,
+            text="Chest offset (+ lowers torso, - raises):",
+        ).pack(side="left", padx=(12, 4))
+        ttk.Spinbox(
+            align_row,
+            textvariable=self.align_chest_offset,
+            from_=-30.0,
+            to=30.0,
+            increment=0.5,
+            width=6,
+        ).pack(side="left")
+        ttk.Label(
+            align_row,
+            text="Chest Z (+ back, - forward):",
+        ).pack(side="left", padx=(12, 4))
+        ttk.Spinbox(
+            align_row,
+            textvariable=self.align_chest_offset_z,
+            from_=-30.0,
+            to=30.0,
+            increment=0.5,
+            width=6,
+        ).pack(side="left")
+        ttk.Label(
+            align_row,
+            text="Upper body Z (+ back, - forward):",
+        ).pack(side="left", padx=(12, 4))
+        ttk.Spinbox(
+            align_row,
+            textvariable=self.align_upper_body_z,
+            from_=-30.0,
+            to=30.0,
+            increment=0.5,
+            width=6,
+        ).pack(side="left")
+        ttk.Checkbutton(
+            align_row,
+            text="Whole set (Armor B parts too)",
+            variable=self.align_whole_set,
+        ).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(
+            align_row,
+            text="Chest bone only",
+            variable=self.align_chest_only,
+        ).pack(side="left", padx=(12, 0))
 
         rig_source = ttk.Frame(mapping)
         rig_source.pack(fill="x", padx=8, pady=(0, 6))
@@ -1442,6 +1547,89 @@ class DualModelGUI(Tk):
             reference_mod = load_kabuto_body_rig(
                 Path(self.kabuto_rig_arc.get())
             )
+        align_whole_set = bool(self.align_whole_set.get())
+        needs_alignment = bool(self.align_rig_to_b.get()) and (
+            align_whole_set
+            or any(side == "A" for side, _ in output_sources.values())
+        )
+        rebase_reference = None
+        if (
+            needs_alignment
+            and self.align_reference_source.get() == ALIGN_REFERENCE_KABUTO_REBASE
+        ):
+            rig_path = Path(self.kabuto_rig_arc.get())
+            try:
+                rebase_reference = rig_path.read_bytes()
+            except OSError as exc:
+                raise ValueError(
+                    f"Cannot read the Kabuto body rig ARC: {rig_path}"
+                ) from exc
+        align_reference = None
+        align_strength = 1.0
+        align_chest_offset = 0.0
+        align_chest_offset_z = 0.0
+        align_upper_body_z = 0.0
+        if rebase_reference is None and needs_alignment:
+            try:
+                align_strength = float(str(self.align_strength.get()).replace(",", "."))
+            except ValueError as exc:
+                raise ValueError("Alignment strength must be a number from 0 to 1.") from exc
+            if not 0.0 <= align_strength <= 1.0:
+                raise ValueError("Alignment strength must be a number from 0 to 1.")
+            try:
+                align_chest_offset = float(
+                    str(self.align_chest_offset.get()).replace(",", ".")
+                )
+            except ValueError as exc:
+                raise ValueError("Chest offset must be a number.") from exc
+            try:
+                align_chest_offset_z = float(
+                    str(self.align_chest_offset_z.get()).replace(",", ".")
+                )
+            except ValueError as exc:
+                raise ValueError("Chest Z offset must be a number.") from exc
+            try:
+                align_upper_body_z = float(
+                    str(self.align_upper_body_z.get()).replace(",", ".")
+                )
+            except ValueError as exc:
+                raise ValueError("Upper body Z offset must be a number.") from exc
+            reference_options = {}
+            if self.align_reference_source.get() == ALIGN_REFERENCE_ARMOR_A:
+                reference_arcs = [
+                    self.arc_a[slot]["data"]
+                    for slot in ("body", "arm", "wst", "leg", "helm")
+                ]
+                reference_name = "Armor A"
+                reference_options = {"skinned_first": True}
+            elif self.align_reference_source.get() == ALIGN_REFERENCE_ARMOR_B:
+                reference_arcs = [
+                    self.arc_b[slot]["data"]
+                    for slot in ("body", "arm", "wst", "leg", "helm")
+                ]
+                reference_name = "Armor B"
+            else:
+                rig_path = Path(self.kabuto_rig_arc.get())
+                try:
+                    reference_arcs = [rig_path.read_bytes()]
+                except OSError as exc:
+                    raise ValueError(
+                        f"Cannot read the Kabuto body rig ARC: {rig_path}"
+                    ) from exc
+                reference_name = "Kabuto rig"
+            try:
+                align_reference = reference_rig_from_arcs(
+                    reference_arcs, **reference_options
+                )
+            except ValueError as exc:
+                raise ValueError(f"{reference_name} skeleton: {exc}") from exc
+            if self.align_chest_only.get():
+                try:
+                    align_reference = restrict_reference_rig(
+                        align_reference, CHEST_ONLY_BONE_IDS
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"{reference_name} skeleton: {exc}") from exc
         output_arcs = {}
         output_models = {}
         for target_slot, (source_side, source_slot) in output_sources.items():
@@ -1453,6 +1641,30 @@ class DualModelGUI(Tk):
             if (source_side, source_slot) in normalize_sources:
                 try:
                     source_data = normalize_arc_rig(source_data, reference_mod)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Armor {source_side} {source_slot}: {exc}"
+                    ) from exc
+            retarget_this = source_side == "A" or align_whole_set
+            if retarget_this and rebase_reference is not None:
+                try:
+                    source_data = rebase_arc_to_reference(
+                        source_data, rebase_reference
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Armor {source_side} {source_slot}: {exc}"
+                    ) from exc
+            if retarget_this and align_reference is not None:
+                try:
+                    source_data = align_arc_rig(
+                        source_data,
+                        align_reference,
+                        align_strength,
+                        align_chest_offset,
+                        align_chest_offset_z,
+                        align_upper_body_z,
+                    )
                 except ValueError as exc:
                     raise ValueError(
                         f"Armor {source_side} {source_slot}: {exc}"

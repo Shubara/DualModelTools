@@ -2,6 +2,7 @@
 """Inspect or move complete MHGU armor ARC slots."""
 
 import argparse
+import math
 import struct
 import zlib
 from pathlib import Path
@@ -20,6 +21,25 @@ BONE_INFO_SIZE = 24
 BONE_MATRIX_SIZE = 64
 BONE_LUT_SIZE = 256
 BONE_MAP_RECORD_SIZE = 32
+MOD_CENTER_OFFSET = 0x40
+MOD_MIN_RIG_POINTER = 0x50
+NO_PARENT_BONE = 0xFF
+RIG_CHANGE_TOLERANCE = 1e-3
+MOD_VERTEX_POINTER_OFFSET = 0x34
+MOD_VERTEX_SIZE = 28
+MOD_POSITION_RANGE = 32767.0
+RIG_MATRIX_TOLERANCE = 1e-3
+RIG_VOTE_PRECISION = 2
+# Bone ids of the base player skeleton (the 19 bones of the template body rig).
+# Higher ids are model-specific extras such as capes and scarves; their ids are
+# reused with different meaning by different models, so they are never aligned.
+CHEST_BONE_ID = 2
+CHEST_ONLY_BONE_IDS = frozenset((CHEST_BONE_ID,))
+# Chest, neck, head and both arm chains (shoulder to hand).
+UPPER_BODY_BONE_IDS = frozenset((2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))
+STANDARD_BONE_IDS = frozenset((
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19,
+))
 
 
 def parse_arc(data):
@@ -190,6 +210,549 @@ def normalize_arc_rig(data, reference_mod):
 
     if normalized_models == 0:
         raise ValueError("ARC contains no rModel with vertices to normalize")
+    return _build_arc(data, resources, first_resource)
+
+
+def _rig_float_matrix(mod, offset):
+    return struct.unpack_from("<16f", mod, offset)
+
+
+def _mod_rig_pose(mod):
+    """Read the bone hierarchy as absolute bind positions.
+
+    A MOD stores, per bone, a 24-byte info record, a local matrix and an
+    inverse-bind matrix. The inverse translation is relative to the model
+    bounding-box centre, so the absolute bone position is ``centre - t``.
+    Only translation-only local matrices and uniform-scale inverse matrices
+    are supported.
+    """
+    layout = _mod_rig_layout(mod)
+    base = layout["ptr_bone"]
+    count = layout["bone_count"]
+    if base < MOD_MIN_RIG_POINTER:
+        raise ValueError("unsupported MOD header: rig overlaps the bounds block")
+    has_vertices = len(mod) >= 16 and struct.unpack_from("<I", mod, 12)[0] > 0
+    center = struct.unpack_from("<3f", mod, MOD_CENTER_OFFSET)
+
+    identity_cells = (0, 1, 2, 4, 5, 6, 8, 9, 10)
+    bones = []
+    for index in range(count):
+        info = base + index * BONE_INFO_SIZE
+        bone_id, parent = mod[info], mod[info + 1]
+        if parent != NO_PARENT_BONE and parent >= count:
+            raise ValueError("bone hierarchy references a missing parent bone")
+        local = _rig_float_matrix(
+            mod, base + count * BONE_INFO_SIZE + index * BONE_MATRIX_SIZE
+        )
+        for cell in identity_cells:
+            expected = 1.0 if cell in (0, 5, 10) else 0.0
+            if abs(local[cell] - expected) > RIG_MATRIX_TOLERANCE:
+                raise ValueError("bone rotations in the local matrices are not supported")
+        if has_vertices:
+            inverse = _rig_float_matrix(
+                mod,
+                base + count * (BONE_INFO_SIZE + BONE_MATRIX_SIZE)
+                + index * BONE_MATRIX_SIZE,
+            )
+            scale = inverse[0]
+            if scale <= 0 or any(
+                abs(inverse[cell] - (scale if cell in (0, 5, 10) else 0.0))
+                > RIG_MATRIX_TOLERANCE * scale
+                for cell in identity_cells
+            ):
+                raise ValueError("inverse bind matrices are not uniform-scale translations")
+        bones.append({
+            "id": bone_id,
+            "parent": None if parent == NO_PARENT_BONE else parent,
+            "local": tuple(local[12:15]),
+        })
+
+    absolute = [None] * count
+
+    def resolve(index, depth=0):
+        if absolute[index] is not None:
+            return absolute[index]
+        if depth > count:
+            raise ValueError("bone hierarchy contains a cycle")
+        parent = bones[index]["parent"]
+        origin = (0.0, 0.0, 0.0) if parent is None else resolve(parent, depth + 1)
+        absolute[index] = tuple(
+            origin[axis] + bones[index]["local"][axis] for axis in range(3)
+        )
+        return absolute[index]
+
+    for index in range(count):
+        bones[index]["abs"] = resolve(index)
+    return {
+        "ptr_bone": base,
+        "center": center,
+        "has_vertices": has_vertices,
+        "bones": bones,
+    }
+
+
+def collect_reference_rig(mods, bone_ids=STANDARD_BONE_IDS):
+    """Return ``{bone_id: absolute_position}`` agreed on by the given MODs.
+
+    ``mods`` is ordered by priority. For each base-skeleton bone id the
+    position most MODs agree on wins; ties go to the earliest MOD.
+    """
+    votes = {}
+    for order, mod in enumerate(mods):
+        try:
+            pose = _mod_rig_pose(mod)
+        except ValueError:
+            continue
+        for bone in pose["bones"]:
+            if bone["id"] not in bone_ids:
+                continue
+            key = tuple(round(value, RIG_VOTE_PRECISION) for value in bone["abs"])
+            options = votes.setdefault(bone["id"], {})
+            seen, first, position = options.get(key, (0, order, bone["abs"]))
+            options[key] = (seen + 1, first, position)
+    rig = {
+        bone_id: max(options.values(), key=lambda item: (item[0], -item[1]))[2]
+        for bone_id, options in votes.items()
+    }
+    if not rig:
+        raise ValueError("no usable reference rig found in the supplied models")
+    return rig
+
+
+def _arc_mod_payloads(data):
+    for entry in parse_arc(data):
+        if entry["resource_type"] != RMODEL:
+            continue
+        payload = bytes(data[entry["offset"]:entry["offset"] + entry["size"]])
+        if entry["flags"] & 0x40000000:
+            try:
+                payload = zlib.decompress(payload)
+            except zlib.error as exc:
+                raise ValueError(
+                    f"could not decompress model resource {entry['name']}"
+                ) from exc
+        if payload[:4] == b"MOD\0":
+            yield payload
+
+
+def reference_rig_from_arcs(arcs, skinned_first=False):
+    """Build the reference rig from ARC files given in priority order.
+
+    With ``skinned_first`` the rig authored with a mesh wins: models that have
+    vertices decide every bone they contain, and the mesh-less parts
+    (``arm``/``wst``/``leg``) only fill in the bones that no skinned model has.
+    """
+    mods = []
+    for data in arcs:
+        mods.extend(_arc_mod_payloads(data))
+    if not skinned_first:
+        return collect_reference_rig(mods)
+    skinned = [
+        mod for mod in mods
+        if len(mod) >= 16 and struct.unpack_from("<I", mod, 12)[0] > 0
+    ]
+    plain = [mod for mod in mods if not any(mod is other for other in skinned)]
+    rig = {}
+    for group in (plain, skinned):
+        if not group:
+            continue
+        try:
+            rig.update(collect_reference_rig(group))
+        except ValueError:
+            continue
+    if not rig:
+        raise ValueError("no usable reference rig found in the supplied models")
+    return rig
+
+
+def restrict_reference_rig(reference_rig, bone_ids):
+    """Keep only ``bone_ids`` of a reference rig so other bones stay as authored."""
+    restricted = {
+        bone_id: position
+        for bone_id, position in reference_rig.items()
+        if bone_id in bone_ids
+    }
+    if not restricted:
+        raise ValueError("reference rig has none of the requested bones")
+    return restricted
+
+
+def align_mod_rig(
+    mod,
+    reference_rig,
+    strength=1.0,
+    chest_offset=0.0,
+    chest_offset_z=0.0,
+    upper_body_offset_z=0.0,
+):
+    """Move the bones the model shares with ``reference_rig`` to the reference.
+
+    The game animates the reference skeleton. A model authored with a
+    different bind pose (for example a chest bone at another height) is
+    displaced by the difference, which shows up as a shifted torso. Aligning
+    the bone positions and the matching inverse-bind translations makes the
+    mesh render where it was authored. Bones that the reference does not know
+    (capes, scarves) keep their absolute position and are re-anchored to
+    their moved parent. Vertices, skin weights, the bone-map records and the
+    inverse-bind scale are left untouched.
+
+    ``strength`` blends between keeping the model's own bone positions (0.0)
+    and moving them fully onto the reference (1.0). With a value below 1 the
+    mesh keeps ``(1 - strength)`` of the original offset, which lifts a torso
+    that ends up slightly too low after a full alignment.
+
+    ``chest_offset`` adds a fixed height (model units) to the aligned chest
+    bone. Because the game places the mesh at ``game_bone - bind_bone``, a
+    positive value lowers the torso and a negative value raises it. The neck,
+    shoulders and other bones keep their own target positions.
+    ``chest_offset_z`` does the same along the depth axis: the character faces
+    +Z, so a positive value moves the torso back and a negative one forward.
+    ``upper_body_offset_z`` shifts the chest, neck, head and both arms
+    together along Z (same sign convention), keeping their relative layout.
+    """
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError("alignment strength must be between 0 and 1")
+    pose = _mod_rig_pose(mod)
+    bones = pose["bones"]
+    if not any(bone["id"] in reference_rig for bone in bones):
+        raise ValueError("model shares no bones with the reference rig")
+
+    count = len(bones)
+    base = pose["ptr_bone"]
+    center = pose["center"]
+    reference_rig = dict(reference_rig)
+    if (chest_offset or chest_offset_z) and CHEST_BONE_ID in reference_rig:
+        x, y, z = reference_rig[CHEST_BONE_ID]
+        reference_rig[CHEST_BONE_ID] = (x, y + chest_offset, z + chest_offset_z)
+    target = [
+        tuple(
+            bone["abs"][axis]
+            + strength * (reference_rig[bone["id"]][axis] - bone["abs"][axis])
+            for axis in range(3)
+        )
+        if bone["id"] in reference_rig
+        else bone["abs"]
+        for bone in bones
+    ]
+    if upper_body_offset_z:
+        for index, bone in enumerate(bones):
+            if bone["id"] in UPPER_BODY_BONE_IDS:
+                x, y, z = target[index]
+                target[index] = (x, y, z + upper_body_offset_z)
+    result = bytearray(mod)
+    for index, bone in enumerate(bones):
+        parent = bone["parent"]
+        origin = (0.0, 0.0, 0.0) if parent is None else target[parent]
+        local = tuple(target[index][axis] - origin[axis] for axis in range(3))
+        if any(
+            abs(local[axis] - bone["local"][axis]) > RIG_CHANGE_TOLERANCE
+            for axis in range(3)
+        ):
+            struct.pack_into(
+                "<3f",
+                result,
+                base + count * BONE_INFO_SIZE + index * BONE_MATRIX_SIZE + 48,
+                *local,
+            )
+            struct.pack_into(
+                "<4f",
+                result,
+                base + index * BONE_INFO_SIZE + 8,
+                math.sqrt(sum(value * value for value in local)),
+                *local,
+            )
+        if pose["has_vertices"] and any(
+            abs(target[index][axis] - bone["abs"][axis]) > RIG_CHANGE_TOLERANCE
+            for axis in range(3)
+        ):
+            struct.pack_into(
+                "<3f",
+                result,
+                base
+                + count * (BONE_INFO_SIZE + BONE_MATRIX_SIZE)
+                + index * BONE_MATRIX_SIZE
+                + 48,
+                *(center[axis] - target[index][axis] for axis in range(3)),
+            )
+    return bytes(result)
+
+
+def align_arc_rig(
+    data,
+    reference_rig,
+    strength=1.0,
+    chest_offset=0.0,
+    chest_offset_z=0.0,
+    upper_body_offset_z=0.0,
+):
+    """Apply :func:`align_mod_rig` to every rModel in an ARC.
+
+    ARCs without a rigged model are returned unchanged.
+    """
+    entries = parse_arc(data)
+    first_resource = min(
+        (entry["offset"] for entry in entries),
+        default=12 + len(entries) * 80,
+    )
+    resources = []
+    changed = False
+    for entry in entries:
+        start = entry["offset"]
+        end = start + entry["size"]
+        if start < 0 or end > len(data):
+            raise ValueError(f"incomplete ARC resource: {entry['name']}")
+        payload = bytes(data[start:end])
+        if entry["resource_type"] == RMODEL:
+            compressed = bool(entry["flags"] & 0x40000000)
+            try:
+                mod = zlib.decompress(payload) if compressed else payload
+            except zlib.error as exc:
+                raise ValueError(
+                    f"could not decompress model resource {entry['name']}"
+                ) from exc
+            if mod[:4] == b"MOD\0" and len(mod) >= 16:
+                has_vertices = struct.unpack_from("<I", mod, 12)[0] > 0
+                try:
+                    aligned = align_mod_rig(
+                        mod,
+                        reference_rig,
+                        strength,
+                        chest_offset,
+                        chest_offset_z,
+                        upper_body_offset_z,
+                    )
+                except ValueError as exc:
+                    if not has_vertices and "shares no bones" in str(exc):
+                        aligned = mod
+                    else:
+                        raise ValueError(
+                            f"cannot align rig of {entry['name']}: {exc}"
+                        ) from exc
+                if aligned != mod:
+                    payload = zlib.compress(aligned) if compressed else aligned
+                    changed = True
+        resources.append((
+            bytes(entry["raw_name"]),
+            entry["resource_type"],
+            entry["flags"],
+            payload,
+        ))
+    if not changed:
+        return bytes(data)
+    return _build_arc(data, resources, first_resource)
+
+
+def _mod_inverse_scale(mod, pose):
+    count = len(pose["bones"])
+    return struct.unpack_from("<f", mod, pose["ptr_bone"] + count * 88)[0]
+
+
+def _mod_vertex_block(mod):
+    count = struct.unpack_from("<I", mod, 12)[0]
+    start = struct.unpack_from("<I", mod, MOD_VERTEX_POINTER_OFFSET)[0]
+    if (
+        count == 0
+        or start < MOD_HEADER_SIZE
+        or start + count * MOD_VERTEX_SIZE > len(mod)
+    ):
+        raise ValueError("invalid MOD vertex block")
+    return start, count
+
+
+def rebase_mod_to_reference(mod, reference_mod):
+    """Give a model the reference rig's bone section without moving its mesh.
+
+    The reference (for example the Kabuto template body) supplies the bone
+    info, local matrices and inverse-bind matrices of every bone id the two
+    models share, byte for byte. Because those inverse matrices also carry the
+    reference's quantisation scale and bounds centre, the vertex positions are
+    re-encoded to that scale and centre, so every vertex keeps its position.
+    Bones the reference does not know (capes, scarves) keep their absolute
+    position, are re-anchored to their parent, and get inverse matrices in the
+    reference's scale. The bone count may therefore differ from the reference.
+    """
+    pose = _mod_rig_pose(mod)
+    reference = _mod_rig_pose(reference_mod)
+    if not pose["has_vertices"] or not reference["has_vertices"]:
+        raise ValueError("both models need a vertex block to rebase a rig")
+    layout = _mod_rig_layout(mod)
+    bones = pose["bones"]
+    ref_bones = reference["bones"]
+    count = len(bones)
+    ref_count = len(ref_bones)
+    base = pose["ptr_bone"]
+    ref_base = reference["ptr_bone"]
+
+    src_index = {bone["id"]: index for index, bone in enumerate(bones)}
+    ref_index = {bone["id"]: index for index, bone in enumerate(ref_bones)}
+    if not any(bone_id in src_index for bone_id in ref_index):
+        raise ValueError("model shares no bones with the reference rig")
+    for bone_id, index in ref_index.items():
+        if bone_id not in src_index:
+            continue
+        parent = ref_bones[index]["parent"]
+        ref_parent_id = None if parent is None else ref_bones[parent]["id"]
+        own_parent = bones[src_index[bone_id]]["parent"]
+        own_parent_id = None if own_parent is None else bones[own_parent]["id"]
+        if ref_parent_id != own_parent_id:
+            raise ValueError(
+                f"bone id {bone_id} has a different parent than the reference"
+            )
+
+    scale = _mod_inverse_scale(reference_mod, reference)
+    old_scale = _mod_inverse_scale(mod, pose)
+    old_center = pose["center"]
+    new_center = reference["center"]
+
+    new_abs = [
+        ref_bones[ref_index[bone["id"]]]["abs"]
+        if bone["id"] in ref_index
+        else bone["abs"]
+        for bone in bones
+    ]
+    matrix_pair = BONE_INFO_SIZE + BONE_MATRIX_SIZE
+    result = bytearray(mod)
+    for index, bone in enumerate(bones):
+        info = base + index * BONE_INFO_SIZE
+        local_at = base + count * BONE_INFO_SIZE + index * BONE_MATRIX_SIZE
+        inverse_at = base + count * matrix_pair + index * BONE_MATRIX_SIZE
+        if bone["id"] in ref_index:
+            source = ref_index[bone["id"]]
+            record = bytearray(
+                reference_mod[
+                    ref_base + source * BONE_INFO_SIZE:
+                    ref_base + (source + 1) * BONE_INFO_SIZE
+                ]
+            )
+            for field in (1, 2):
+                value = record[field]
+                if value < ref_count and ref_bones[value]["id"] in src_index:
+                    record[field] = src_index[ref_bones[value]["id"]]
+                else:
+                    record[field] = mod[info + field]
+            result[info:info + BONE_INFO_SIZE] = record
+            ref_local = ref_base + ref_count * BONE_INFO_SIZE + source * BONE_MATRIX_SIZE
+            ref_inverse = ref_base + ref_count * matrix_pair + source * BONE_MATRIX_SIZE
+            result[local_at:local_at + BONE_MATRIX_SIZE] = reference_mod[
+                ref_local:ref_local + BONE_MATRIX_SIZE
+            ]
+            result[inverse_at:inverse_at + BONE_MATRIX_SIZE] = reference_mod[
+                ref_inverse:ref_inverse + BONE_MATRIX_SIZE
+            ]
+            continue
+
+        parent = bone["parent"]
+        origin = (0.0, 0.0, 0.0) if parent is None else new_abs[parent]
+        local = tuple(new_abs[index][axis] - origin[axis] for axis in range(3))
+        if any(
+            abs(local[axis] - bone["local"][axis]) > RIG_CHANGE_TOLERANCE
+            for axis in range(3)
+        ):
+            struct.pack_into("<3f", result, local_at + 48, *local)
+            struct.pack_into(
+                "<4f",
+                result,
+                info + 8,
+                math.sqrt(sum(value * value for value in local)),
+                *local,
+            )
+        inverse = list(struct.unpack_from("<16f", mod, inverse_at))
+        inverse[0] = inverse[5] = inverse[10] = scale
+        for axis in range(3):
+            inverse[12 + axis] = new_center[axis] - new_abs[index][axis]
+        struct.pack_into("<16f", result, inverse_at, *inverse)
+
+    start, vertex_count = _mod_vertex_block(mod)
+    factor = old_scale / MOD_POSITION_RANGE
+    inverse_factor = MOD_POSITION_RANGE / scale
+    radius = 0.0
+    for vertex in range(vertex_count):
+        offset = start + vertex * MOD_VERTEX_SIZE
+        x, y, z = struct.unpack_from("<3h", mod, offset)
+        world = (
+            old_center[0] + x * factor,
+            old_center[1] + y * factor,
+            old_center[2] + z * factor,
+        )
+        encoded = tuple(
+            round((world[axis] - new_center[axis]) * inverse_factor)
+            for axis in range(3)
+        )
+        if any(abs(value) > 32767 for value in encoded):
+            raise ValueError(
+                "mesh does not fit the reference model's position range"
+            )
+        struct.pack_into("<3h", result, offset, *encoded)
+        radius = max(
+            radius,
+            math.sqrt(
+                sum((world[axis] - new_center[axis]) ** 2 for axis in range(3))
+            ),
+        )
+    struct.pack_into("<3f", result, MOD_CENTER_OFFSET, *new_center)
+    struct.pack_into("<f", result, MOD_CENTER_OFFSET + 12, radius)
+    for record in range(layout["bone_map_count"]):
+        struct.pack_into(
+            "<4f",
+            result,
+            layout["ptr_bone_map"] + record * BONE_MAP_RECORD_SIZE + 16,
+            *new_center,
+            radius,
+        )
+    return bytes(result)
+
+
+def rebase_arc_to_reference(data, reference_arc):
+    """Apply :func:`rebase_mod_to_reference` to every skinned model in an ARC."""
+    reference_mod = None
+    for payload in _arc_mod_payloads(reference_arc):
+        if len(payload) >= 16 and struct.unpack_from("<I", payload, 12)[0] > 0:
+            reference_mod = payload
+            break
+    if reference_mod is None:
+        raise ValueError("reference ARC contains no skinned model")
+    entries = parse_arc(data)
+    first_resource = min(
+        (entry["offset"] for entry in entries),
+        default=12 + len(entries) * 80,
+    )
+    resources = []
+    changed = False
+    for entry in entries:
+        start = entry["offset"]
+        end = start + entry["size"]
+        if start < 0 or end > len(data):
+            raise ValueError(f"incomplete ARC resource: {entry['name']}")
+        payload = bytes(data[start:end])
+        if entry["resource_type"] == RMODEL:
+            compressed = bool(entry["flags"] & 0x40000000)
+            try:
+                mod = zlib.decompress(payload) if compressed else payload
+            except zlib.error as exc:
+                raise ValueError(
+                    f"could not decompress model resource {entry['name']}"
+                ) from exc
+            if (
+                mod[:4] == b"MOD\0"
+                and len(mod) >= 16
+                and struct.unpack_from("<I", mod, 12)[0] > 0
+            ):
+                try:
+                    rebased = rebase_mod_to_reference(mod, reference_mod)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"cannot rebase rig of {entry['name']}: {exc}"
+                    ) from exc
+                payload = zlib.compress(rebased) if compressed else rebased
+                changed = True
+        resources.append((
+            bytes(entry["raw_name"]),
+            entry["resource_type"],
+            entry["flags"],
+            payload,
+        ))
+    if not changed:
+        return bytes(data)
     return _build_arc(data, resources, first_resource)
 
 

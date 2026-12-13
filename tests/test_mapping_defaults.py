@@ -86,6 +86,7 @@ class FakeExportGUI:
             for side in ("A", "B")
         }
         self.kabuto_rig_arc = FakeVariable("unused.arc")
+        self.align_rig_to_b = FakeVariable(False)
         self.b_slot_sources = {slot: slot for slot in SLOTS}
         for slot in SLOTS:
             path = rf"player\mod\m\pl002\m_{slot}002"
@@ -307,6 +308,74 @@ class MappingDefaultTests(unittest.TestCase):
                     ),
                     b"A:helm:normalized->player\\mod\\m\\pl002\\m_body002",
                 )
+
+
+    def test_export_aligns_moved_armor_a_skeleton_to_armor_b(self):
+        gui = FakeExportGUI()
+        gui.align_rig_to_b.set(True)
+        gui.slot_maps["helm"].set("body")
+
+        def fake_rewrite(
+            data,
+            source_path=None,
+            target_path=None,
+            hide_hunter_head_hair=False,
+        ):
+            if source_path and target_path:
+                return data + b"->" + target_path.encode("ascii")
+            return data
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "merged.zip"
+            with patch(
+                "dual_model_gui.reference_rig_from_arcs",
+                return_value={2: (0.0, 24.0, 0.0)},
+            ) as reference:
+                with patch(
+                    "dual_model_gui.align_arc_rig",
+                    return_value=b"A:helm:aligned",
+                ) as align:
+                    with patch("dual_model_gui.rewrite_arc", side_effect=fake_rewrite):
+                        with patch(
+                            "dual_model_gui.ensure_helm_xfs",
+                            return_value=b"B:helm",
+                        ):
+                            gui.write_merged_armor_zip(output, "m", "002")
+
+            reference.assert_called_once_with([
+                b"B:body", b"B:arm", b"B:wst", b"B:leg", b"B:helm",
+            ])
+            align.assert_called_once_with(b"A:helm", {2: (0.0, 24.0, 0.0)})
+            with ZipFile(output) as archive:
+                self.assertEqual(
+                    archive.read(
+                        "romfs/nativeNX/arc/player/com/m/002/body.arc"
+                    ),
+                    b"A:helm:aligned->player\\mod\\m\\pl002\\m_body002",
+                )
+
+    def test_export_skips_alignment_when_disabled_or_nothing_moves_from_a(self):
+        for enabled, moved in ((False, True), (True, False)):
+            with self.subTest(enabled=enabled, moved=moved):
+                gui = FakeExportGUI()
+                gui.align_rig_to_b.set(enabled)
+                if moved:
+                    gui.slot_maps["helm"].set("body")
+                with tempfile.TemporaryDirectory() as directory:
+                    output = Path(directory) / "merged.zip"
+                    with patch("dual_model_gui.reference_rig_from_arcs") as reference:
+                        with patch("dual_model_gui.align_arc_rig") as align:
+                            with patch(
+                                "dual_model_gui.rewrite_arc",
+                                side_effect=lambda data, *a, **k: data,
+                            ):
+                                with patch(
+                                    "dual_model_gui.ensure_helm_xfs",
+                                    return_value=b"B:helm",
+                                ):
+                                    gui.write_merged_armor_zip(output, "m", "002")
+                    reference.assert_not_called()
+                    align.assert_not_called()
 
 
 if __name__ == "__main__":

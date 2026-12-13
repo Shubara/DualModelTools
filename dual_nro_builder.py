@@ -12,9 +12,9 @@ from pathlib import Path
 from dual_nro_template import UNICORN_TEMPLATE
 
 SOURCE_DIR = Path(__file__).resolve().parent
-NRO_WRAPPER = SOURCE_DIR.parent / "UnicornValor_v1.2_source" / "nro.py"
-START_FILE = SOURCE_DIR.parent / "UnicornValor_v1.2_source" / "start.S"
-LINKER_FILE = SOURCE_DIR.parent / "UnicornValor_v1.2_source" / "plugin.ld"
+NRO_WRAPPER = SOURCE_DIR / "template" / "nro.py"
+START_FILE = SOURCE_DIR / "template" / "start.S"
+LINKER_FILE = SOURCE_DIR / "template" / "plugin.ld"
 
 
 def c_string(value):

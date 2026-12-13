@@ -1,8 +1,14 @@
+import math
 import struct
 import unittest
 import zlib
 
 from arc_slot_tool import (
+    _mod_rig_pose,
+    align_arc_rig,
+    align_mod_rig,
+    collect_reference_rig,
+    reference_rig_from_arcs,
     ARC_HEADER,
     HAIRSTYLE_COUNT,
     HAIRSTYLE_ENTRY_PREFIX,
@@ -317,6 +323,182 @@ class ArcRigNormalizationTests(unittest.TestCase):
                 make_arc([(RMODEL, 0, empty_mod)]),
                 self.reference,
             )
+
+
+def make_rig_mod(bones, center=(0.0, -10.0, 5.0), scale=100.0, vertices=1):
+    """MOD with real bone info/local/inverse blocks; parents precede children."""
+    count = len(bones)
+    ptr_bone = 0x84
+    ptr_bone_map = ptr_bone + count * 152 + 256
+    ptr_mat_id = ptr_bone_map + 32
+    mod = bytearray(ptr_mat_id + 8)
+    mod[:4] = b"MOD\0"
+    struct.pack_into("<H", mod, 6, count)
+    struct.pack_into("<II", mod, 12, vertices, vertices * 3)
+    struct.pack_into("<I", mod, 24, 28 * vertices)
+    struct.pack_into("<I", mod, 32, 1)
+    struct.pack_into("<III", mod, 36, ptr_bone, ptr_bone_map, ptr_mat_id)
+    struct.pack_into("<3f", mod, 0x40, *center)
+    absolute = []
+    for index, (bone_id, parent, local) in enumerate(bones):
+        origin = (0.0, 0.0, 0.0) if parent == 255 else absolute[parent]
+        position = tuple(origin[axis] + local[axis] for axis in range(3))
+        absolute.append(position)
+        info = ptr_bone + index * 24
+        mod[info], mod[info + 1] = bone_id, parent
+        struct.pack_into(
+            "<5f", mod, info + 4, 1.0, math.sqrt(sum(v * v for v in local)), *local
+        )
+        local_matrix = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *local, 1)
+        struct.pack_into(
+            "<16f", mod, ptr_bone + count * 24 + index * 64, *local_matrix
+        )
+        inverse = (
+            scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0,
+            *(center[axis] - position[axis] for axis in range(3)), 1,
+        )
+        struct.pack_into(
+            "<16f", mod, ptr_bone + count * 88 + index * 64, *inverse
+        )
+    lut = ptr_bone + count * 152
+    mod[lut:lut + 256] = bytes(range(256))
+    mod[ptr_mat_id:] = b"meshtail"
+    return bytes(mod)
+
+
+class ArcRigAlignmentTests(unittest.TestCase):
+    # Reference: waist(1) at -3, chest(2) 27 above it, neck(3) 20 above that.
+    REFERENCE_BONES = (
+        (0, 255, (0.0, 0.0, 0.0)),
+        (1, 0, (0.0, -3.0, 0.0)),
+        (2, 1, (0.0, 27.0, 0.4)),
+        (3, 2, (0.0, 20.0, -2.1)),
+    )
+    # Source: same neck position, but the chest bone sits 20 units too low and
+    # a cape bone (id 20) hangs off it.
+    SOURCE_BONES = (
+        (0, 255, (0.0, 0.0, 0.0)),
+        (1, 0, (0.0, -3.0, 0.0)),
+        (2, 1, (0.0, 7.0, 2.0)),
+        (3, 2, (0.0, 40.0, -4.1)),
+        (20, 2, (0.0, 20.0, -2.0)),
+        (21, 4, (0.0, 0.0, -25.0)),
+    )
+
+    def setUp(self):
+        self.reference = make_rig_mod(self.REFERENCE_BONES, vertices=0)
+        self.reference_rig = collect_reference_rig([self.reference])
+        self.source = make_rig_mod(self.SOURCE_BONES, center=(0.0, -12.0, -20.0))
+
+    def test_chest_moves_to_reference_and_cape_stays_in_place(self):
+        before = _mod_rig_pose(self.source)["bones"]
+        aligned = align_mod_rig(self.source, self.reference_rig)
+        after = _mod_rig_pose(aligned)["bones"]
+
+        self.assertAlmostEqual(after[2]["abs"][1], 24.0, places=3)
+        self.assertAlmostEqual(after[2]["abs"][2], 0.4, places=3)
+        self.assertAlmostEqual(after[2]["local"][1], 27.0, places=3)
+        self.assertAlmostEqual(after[3]["abs"][1], 44.0, places=3)
+        for index in (4, 5):
+            for axis in range(3):
+                self.assertAlmostEqual(
+                    after[index]["abs"][axis], before[index]["abs"][axis], places=3
+                )
+        self.assertAlmostEqual(after[4]["local"][1], 0.0, places=3)
+        self.assertAlmostEqual(after[4]["local"][2], -0.4, places=3)
+        self.assertEqual(after[5]["local"], before[5]["local"])
+
+    def test_inverse_bind_uses_model_centre_and_keeps_model_scale(self):
+        aligned = align_mod_rig(self.source, self.reference_rig)
+        count = len(self.SOURCE_BONES)
+        chest = struct.unpack_from("<16f", aligned, 0x84 + count * 88 + 2 * 64)
+        self.assertAlmostEqual(chest[0], 100.0)
+        self.assertAlmostEqual(chest[13], -12.0 - 24.0, places=3)
+        self.assertAlmostEqual(chest[14], -20.0 - 0.4, places=3)
+        cape = struct.unpack_from("<16f", aligned, 0x84 + count * 88 + 4 * 64)
+        original = struct.unpack_from("<16f", self.source, 0x84 + count * 88 + 4 * 64)
+        self.assertEqual(cape, original)
+
+    def test_vertices_bone_map_and_size_are_untouched(self):
+        aligned = align_mod_rig(self.source, self.reference_rig)
+        count = len(self.SOURCE_BONES)
+        tail = 0x84 + count * 152
+        self.assertEqual(len(aligned), len(self.source))
+        self.assertEqual(aligned[tail:], self.source[tail:])
+        self.assertEqual(aligned[:0x84], self.source[:0x84])
+
+    def test_alignment_is_idempotent_and_ignores_matching_rigs(self):
+        aligned = align_mod_rig(self.source, self.reference_rig)
+        self.assertEqual(align_mod_rig(aligned, self.reference_rig), aligned)
+        same = make_rig_mod(self.REFERENCE_BONES)
+        self.assertEqual(align_mod_rig(same, self.reference_rig), same)
+
+    def test_models_without_vertices_only_get_bone_positions(self):
+        source = make_rig_mod(self.SOURCE_BONES, vertices=0)
+        aligned = align_mod_rig(source, self.reference_rig)
+        count = len(self.SOURCE_BONES)
+        inverse_block = slice(0x84 + count * 88, 0x84 + count * 152)
+        self.assertEqual(aligned[inverse_block], source[inverse_block])
+        self.assertAlmostEqual(
+            _mod_rig_pose(aligned)["bones"][2]["abs"][1], 24.0, places=3
+        )
+
+    def test_rejects_models_with_no_shared_bones_or_rotations(self):
+        stranger = make_rig_mod(((40, 255, (0.0, 0.0, 0.0)),))
+        with self.assertRaisesRegex(ValueError, "shares no bones"):
+            align_mod_rig(stranger, self.reference_rig)
+
+        rotated = bytearray(self.source)
+        struct.pack_into("<f", rotated, 0x84 + len(self.SOURCE_BONES) * 24 + 2 * 64, 0.5)
+        with self.assertRaisesRegex(ValueError, "rotations"):
+            align_mod_rig(bytes(rotated), self.reference_rig)
+
+    def test_reference_rig_follows_the_majority_and_skips_extra_bones(self):
+        odd = make_rig_mod(self.SOURCE_BONES, vertices=0)
+        rig = collect_reference_rig([odd, self.reference, self.reference])
+        self.assertAlmostEqual(rig[2][1], 24.0, places=3)
+        self.assertNotIn(20, rig)
+        with self.assertRaisesRegex(ValueError, "no usable reference"):
+            collect_reference_rig([])
+
+    def test_arc_alignment_handles_compressed_models_and_keeps_other_resources(self):
+        for compressed in (False, True):
+            with self.subTest(compressed=compressed):
+                flags = 0x40000000 if compressed else 0
+                payload = zlib.compress(self.source) if compressed else self.source
+                source_arc = make_arc([
+                    (RMODEL, flags | len(self.source), payload),
+                    (MRL_RESOURCE, 0, b"material"),
+                ])
+                result = align_arc_rig(source_arc, self.reference_rig)
+                entries = parse_arc(result)
+                model = entries[0]
+                data = result[model["offset"]:model["offset"] + model["size"]]
+                if compressed:
+                    data = zlib.decompress(data)
+                self.assertEqual(model["flags"], flags | len(self.source))
+                self.assertEqual(len(entries), 2)
+                self.assertAlmostEqual(
+                    _mod_rig_pose(data)["bones"][2]["abs"][1], 24.0, places=3
+                )
+                last = entries[1]
+                self.assertEqual(
+                    result[last["offset"]:last["offset"] + last["size"]],
+                    b"material",
+                )
+
+    def test_arc_without_models_or_with_aligned_rig_is_returned_unchanged(self):
+        plain = make_arc([(MRL_RESOURCE, 0, b"material")])
+        self.assertEqual(align_arc_rig(plain, self.reference_rig), plain)
+        aligned = make_arc([(RMODEL, len(self.reference), self.reference)])
+        self.assertEqual(align_arc_rig(aligned, self.reference_rig), aligned)
+
+    def test_reference_rig_from_arcs_reads_compressed_models(self):
+        arc = make_arc([
+            (RMODEL, 0x40000000 | len(self.reference), zlib.compress(self.reference))
+        ])
+        rig = reference_rig_from_arcs([arc])
+        self.assertAlmostEqual(rig[3][1], 44.0, places=3)
 
 
 if __name__ == "__main__":

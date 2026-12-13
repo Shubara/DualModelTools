@@ -241,6 +241,63 @@ slot tujuan. Path yang berbeda panjang hanya dapat ditulis jika field MRL
 memiliki padding yang cukup. Operasi ini mengganti seluruh ARC, termasuk mesh
 dan rig.
 
+Opsi **Align moved Armor A skeleton to Armor B** (aktif secara default) menyelaraskan
+skeleton setiap ARC Armor A yang dipindahkan ke set Armor B. Game menganimasikan
+skeleton standar, sedangkan model yang di-rig dengan bind pose berbeda (misalnya tulang
+dada lebih rendah) akan terdorong sebesar selisihnya, sehingga torso tampak bergeser
+ke atas dari pinggul. Alurnya:
+
+- **Reference skeleton** memilih sumber posisi tulang. **Kabuto rig** (default) memakai
+  `template/body.arc` sebagai skeleton asli game, dan berlaku untuk jumlah tulang berapa
+  pun selama id 0-19 ada (tidak harus tepat 19 tulang seperti opsi Kabuto rig lama).
+  **Armor B** memakai model-model Armor B sebagai acuan.
+- Dengan Armor B sebagai acuan, posisi absolut 19 tulang standar (id 0-12 dan 14-19) dibaca dari model-model Armor B
+  (urutan prioritas `body`, `arm`, `wst`, `leg`, `helm`; jika ada beda, posisi yang
+  paling banyak disepakati dipakai).
+- Pada model Armor A, tulang yang sama dipindahkan ke posisi referensi: matriks lokal,
+  record info tulang, dan translasi inverse-bind (relatif terhadap pusat bounding box
+  model) diperbarui. Skala inverse-bind milik model tetap dipertahankan.
+- Tulang di luar skeleton standar (id 20 ke atas, misalnya jubah atau syal) tidak
+  disentuh posisi absolutnya; hanya tulang yang induknya bergeser dipasang ulang ke
+  induk barunya, sehingga simulasi cloth CCL tidak rusak.
+- Vertex, skin weight, bone-map record, LUT, dan ukuran file tidak berubah. Model yang
+  sudah cocok tidak diubah sama sekali. Model dengan rotasi pada matriks lokal atau
+  tanpa satu pun tulang standar ditolak dengan pesan error.
+
+Fungsi ini juga tersedia sebagai `align_arc_rig` di `arc_slot_tool.py`.
+
+Satu set armor hanya memakai satu skeleton: model di semua slot (normal, valor,
+`arm`, `wst`, `leg`) mengikuti kerangka yang sama. Karena itu **Retarget set skeleton**
+bekerja pada seluruh set hasil gabungan:
+
+- **Reference skeleton: Armor A** (default) memakai rig model Armor A sebagai skeleton
+  induk. Rig yang dibuat bersama mesh diutamakan, sedangkan `arm/wst/leg` Armor A hanya
+  melengkapi tulang yang tidak ada di model bermesh.
+- **Whole set (Armor B parts too)** (default aktif) ikut meretarget slot yang berasal dari
+  Armor B, termasuk `arm`, `wst`, `leg`, ke skeleton induk. Posisi diam model tidak berubah
+  karena hanya data tulang dan matriks inverse-bind yang disesuaikan.
+- Model dengan skeleton induk yang sama persis tidak diubah. Model yang dirancang untuk
+  skeleton lain tetap menempel dengan benar, tetapi menekuk mengikuti skeleton induk.
+- Pilih induk dari model yang paling penting dipertahankan tampilannya. Opsi **Kabuto rig**
+  dan **Armor B** tetap tersedia sebagai induk lain; matikan Whole set agar hanya slot dari
+  Armor A yang diselaraskan.
+
+Pilihan **Kabuto rebase** pada Reference skeleton adalah versi Kabuto rig lama yang bekerja
+untuk jumlah tulang berapa pun:
+
+- Info tulang, matriks lokal, dan matriks inverse-bind untuk semua id tulang yang sama
+  dengan template Kabuto disalin byte demi byte, seperti Kabuto rig lama.
+- Matriks inverse-bind Kabuto membawa skala dan titik pusat kuantisasi milik template,
+  sehingga mesh model lain akan mengecil dan bergeser jika disalin mentah-mentah. Karena itu
+  posisi semua vertex dikodekan ulang ke skala dan pusat Kabuto. Posisi dunia vertex tidak
+  berubah (selisih di bawah 0,01 unit), dan pusat serta radius bounding di header dan
+  record bone-map ikut disesuaikan.
+- Tulang di luar template (id 20 ke atas, misalnya jubah) tetap di posisi absolutnya,
+  dipasang ulang ke induknya, dan matriks inverse-nya memakai skala Kabuto.
+- Model ditolak dengan pesan error jika induk tulang berbeda dari template atau mesh tidak
+  muat di rentang posisi template. Opsi Strength, Chest offset, dan Upper body Z tidak
+  dipakai pada mode ini.
+
 Opsi **Kabuto rig** mengganti data tulang, matriks, lookup table, dan bone-map
 records model terpilih dengan data `body.arc` Kabuto. Vertex/mesh tidak
 ditransformasikan. Agar aman, ekspor hanya menerima model dengan jumlah dan urutan
