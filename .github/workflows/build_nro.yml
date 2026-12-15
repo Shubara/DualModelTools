@@ -1,0 +1,30 @@
+name: Build Momiji Dual NRO
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM32 bare-metal GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi python3 zip unzip
+
+      - name: Build Momiji Dual NRO
+        run: |
+          mkdir -p out_pkg/romfs/nativeNX/plugins
+          python3 dual_nro_builder.py config.json --out out_pkg/romfs/nativeNX/plugins/momiji_dual.nro --cc /usr/bin/arm-none-eabi-gcc
+          unzip -q Momiji_Merged_Stage1.zip -d out_pkg
+          cd out_pkg
+          zip -rq ../Momiji_Dual_MHGU_Final.zip romfs
+
+      - name: Upload Final Mod ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Momiji_Dual_MHGU_Final
+          path: Momiji_Dual_MHGU_Final.zip
