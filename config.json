@@ -1,0 +1,23 @@
+{
+  "plugin_name": "Momiji Dual (Normal / Helm Valor)",
+  "log_prefix": "momiji",
+  "major": 1,
+  "minor": 0,
+  "patch": 0,
+  "mode": "valor",
+  "hide_mode": "alpha",
+  "normal": {
+    "path": "player\\mod\\f\\pl001\\f_helm001",
+    "bones": 57,
+    "vertices": 86559,
+    "indices": 419376,
+    "vertex_bytes": 2423652
+  },
+  "active": {
+    "path": "player\\mod\\f\\pl001\\f_arm001",
+    "bones": 57,
+    "vertices": 49680,
+    "indices": 213632,
+    "vertex_bytes": 1391040
+  }
+}
