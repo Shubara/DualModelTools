@@ -1,0 +1,41 @@
+{
+  "plugin_name": "Marie Rose Dual (Police / SGS Valor)",
+  "log_prefix": "marie_rose",
+  "major": 1,
+  "minor": 0,
+  "patch": 0,
+  "mode": "valor",
+  "hide_mode": "alpha",
+  "normal": [
+    {
+      "path": "player\\mod\\f\\pl001\\f_helm001",
+      "bones": 57,
+      "vertices": 49423,
+      "indices": 229992,
+      "vertex_bytes": 1383844
+    },
+    {
+      "path": "player\\mod\\f\\pl001\\f_body001",
+      "bones": 57,
+      "vertices": 19652,
+      "indices": 114752,
+      "vertex_bytes": 550256
+    }
+  ],
+  "active": [
+    {
+      "path": "player\\mod\\f\\pl001\\f_arm001",
+      "bones": 57,
+      "vertices": 50114,
+      "indices": 185272,
+      "vertex_bytes": 1403192
+    },
+    {
+      "path": "player\\mod\\f\\pl001\\f_wst001",
+      "bones": 57,
+      "vertices": 23452,
+      "indices": 59996,
+      "vertex_bytes": 656656
+    }
+  ]
+}
