@@ -1,0 +1,30 @@
+name: Build Marie Rose Dual NRO
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM32 bare-metal GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi python3 zip unzip
+
+      - name: Build Marie Rose Dual NRO and Final ZIP
+        run: |
+          mkdir -p out_pkg/romfs/nativeNX/plugins
+          python3 dual_nro_builder_multislot.py marie_rose_dual_config.json --out out_pkg/romfs/nativeNX/plugins/marie_rose_dual.nro --cc /usr/bin/arm-none-eabi-gcc
+          unzip -q Marie_Rose_Dual_Stage1.zip -d out_pkg
+          cd out_pkg
+          zip -rq ../Marie_Rose_Dual_MHGU_V1.zip romfs
+
+      - name: Upload Final Mod ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Marie_Rose_Dual_MHGU_V1
+          path: Marie_Rose_Dual_MHGU_V1.zip
