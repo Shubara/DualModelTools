@@ -1,3 +1,4 @@
+
 name: Build Kasumi Costume 8 Dual NRO
 
 on:
@@ -15,16 +16,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-arm-none-eabi python3 zip unzip
 
-      - name: Patch template so standalone skins stay visible when unpaired
+      - name: Patch template (village=non-Valor, quest unpaired=visible, quest paired=Valor)
         run: |
           python3 - << 'PY'
           p = "dual_nro_template_multislot.py"
           s = open(p, encoding="utf-8").read()
-          old = "    bool destroy = owned && show_destroy;"
+          old = (
+              "    bool destroy = owned && show_destroy;\n"
+              "    if ((is_normal && destroy) || (is_active && !destroy)) {"
+          )
           new = (
-              "    bool is_paired = owned && pair_ready;\n"
-              "    if (!is_paired) return original_draw(model, context);\n"
-              "    bool destroy = show_destroy;"
+              "    bool hide = false;\n"
+              "    if (!hunter) {\n"
+              "        hide = is_active;\n"
+              "    } else if (owned && pair_ready) {\n"
+              "        hide = (is_normal && show_destroy) || (is_active && !show_destroy);\n"
+              "    }\n"
+              "    if (hide) {"
           )
           assert s.count(old) == 1, f"Unexpected match count: {s.count(old)}"
           open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
