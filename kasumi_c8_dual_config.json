@@ -1,0 +1,27 @@
+{
+  "plugin_name": "Kasumi Costume 8 Dual (Normal / Helmet Valor)",
+  "log_prefix": "kasumi_c8",
+  "major": 1,
+  "minor": 0,
+  "patch": 0,
+  "mode": "valor",
+  "hide_mode": "alpha",
+  "normal": [
+    {
+      "path": "player\\mod\\f\\pl001\\f_helm001",
+      "bones": 57,
+      "vertices": 15232,
+      "indices": 102220,
+      "vertex_bytes": 426496
+    }
+  ],
+  "active": [
+    {
+      "path": "player\\mod\\f\\pl001\\f_arm001",
+      "bones": 57,
+      "vertices": 12050,
+      "indices": 85040,
+      "vertex_bytes": 337400
+    }
+  ]
+}
