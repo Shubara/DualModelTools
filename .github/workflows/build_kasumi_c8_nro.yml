@@ -1,0 +1,46 @@
+name: Build Kasumi Costume 8 Dual NRO
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM32 bare-metal GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi python3 zip unzip
+
+      - name: Patch template so standalone skins stay visible when unpaired
+        run: |
+          python3 - << 'PY'
+          p = "dual_nro_template_multislot.py"
+          s = open(p, encoding="utf-8").read()
+          old = "    bool destroy = owned && show_destroy;"
+          new = (
+              "    bool is_paired = owned && pair_ready;\n"
+              "    if (!is_paired) return original_draw(model, context);\n"
+              "    bool destroy = show_destroy;"
+          )
+          assert s.count(old) == 1, f"Unexpected match count: {s.count(old)}"
+          open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+          print("Patched", p, "successfully")
+          PY
+
+      - name: Build Kasumi Costume 8 Dual NRO and Final ZIP
+        run: |
+          mkdir -p out_pkg/romfs/nativeNX/plugins
+          python3 dual_nro_builder_multislot.py kasumi_c8_dual_config.json --out out_pkg/romfs/nativeNX/plugins/kasumi_c8_dual.nro --cc /usr/bin/arm-none-eabi-gcc
+          unzip -q Kasumi_Costume8_Dual_Stage1.zip -d out_pkg
+          cd out_pkg
+          zip -rq ../Kasumi_Costume8_Dual_MHGU_V1.zip romfs
+
+      - name: Upload Final Mod ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kasumi_Costume8_Dual_MHGU_V1
+          path: Kasumi_Costume8_Dual_MHGU_V1.zip
